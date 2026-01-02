@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Math Runner 3D</title>
+    <style>
+        /* CSS reset & iPad 優化 */
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden; /* 防止滾動 */
+            background-color: #2c3e50;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            touch-action: none; /* 禁止瀏覽器預設觸控行為 */
+        }
+
+        #game-container {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* 抬頭顯示器 (HUD) */
+        #hud {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none; /* 讓點擊穿透到 canvas */
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+
+        /* 頂部問題區 */
+        .question-panel {
+            background: rgba(0, 0, 0, 0.7);
+            color: #fff;
+            padding: 20px 10px;
+            text-align: center;
+            font-size: 40px;
+            font-weight: bold;
+            border-bottom: 4px solid #f1c40f;
+            text-shadow: 2px 2px 0 #000;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+        }
+
+        /* 資訊列 (分數與血量) */
+        .info-bar {
+            display: flex;
+            justify-content: space-between;
+            padding: 15px 20px;
+            font-size: 24px;
+            color: white;
+            font-weight: bold;
+            text-shadow: 1px 1px 2px black;
+        }
+
+        .heart { color: #e74c3c; }
+        .score { color: #f1c40f; }
+
+        /* 遊戲結束 / 開始 畫面 */
+        #menu-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.85);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            color: white;
+            pointer-events: auto;
+            z-index: 100;
+        }
+
+        h1 { font-size: 50px; margin-bottom: 10px; color: #f1c40f; text-transform: uppercase; letter-spacing: 2px; }
+        p { font-size: 20px; margin-bottom: 30px; color: #ecf0f1; }
+        
+        button {
+            background: #e67e22;
+            color: white;
+            border: none;
+            padding: 20px 60px;
+            font-size: 30px;
+            border-radius: 50px;
+            cursor: pointer;
+            box-shadow: 0 6px 0 #d35400;
+            transition: transform 0.1s;
+        }
+        
+        button:active {
+            transform: translateY(4px);
+            box-shadow: 0 2px 0 #d35400;
+        }
+
+        /* 隱藏元素 */
+        .hidden { display: none !important; }
+
+        /* 傷害紅屏特效 */
+        #damage-flash {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: red;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.1s;
+        }
+    </style>
+</head>
+<body>
+
+<div id="game-container">
+    <canvas id="gameCanvas"></canvas>
+    <div id="damage-flash"></div>
+    
+    <div id="hud">
+        <div class="info-bar">
+            <span>SCORE: <span id="score-val">0</span></span>
+            <span>HP: <span id="hp-val">❤❤❤</span></span>
+        </div>
+        <div class="question-panel" id="question-text">準備開始...</div>
+        <div style="flex-grow:1"></div> <!-- 佔位符 -->
+    </div>
+
+    <div id="menu-overlay">
+        <h1 id="menu-title">Math Run</h1>
+        <p id="menu-subtitle">滑動左右選擇正確答案！</p>
+        <p id="final-score" class="hidden">最終分數: 0</p>
+        <button id="start-btn" onclick="startGame()">START</button>
+    </div>
+</div>
+
+<script>
+/**
+ * 遊戲設定與變數
+ */
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// 遊戲狀態
+let gameState = 'MENU'; // MENU, PLAYING, GAMEOVER
+let score = 0;
+let hp = 3;
+let speed = 0;
+let baseSpeed = 0.5; // 基礎速度 (0-1 system)
+let gameTime = 0;
+
+// 跑道設定
+const LANE_COUNT = 3;
+let currentLane = 1; // 0: 左, 1: 中, 2: 右
+const LANE_SWITCH_SPEED = 0.2; // 換道平滑度
+let playerX = 1; // 實際渲染位置 (會平滑移動到 currentLane)
+
+// 題目系統
+let currentProblem = null;
+let obstacles = [];
+let nextSpawnTime = 0;
+
+// 輸入處理
+let touchStartX = 0;
+let touchStartY = 0;
+
+// 音效系統 (Web Audio API)
+const AudioContext = window.AudioContext || window.webkitAudioContext;
+const audioCtx = new AudioContext();
+
+function playSound(type) {
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const gainNode = audioCtx.createGain();
+    osc.connect(gainNode);
+    gainNode.connect(audioCtx.destination);
+
+    const now = audioCtx.currentTime;
+    
+    if (type === 'jump') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(400, now);
+        osc.frequency.exponentialRampToValueAtTime(600, now + 0.1);
+        gainNode.gain.setValueAtTime(0.3, now);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.1);
+        osc.start(now);
+        osc.stop(now + 0.1);
+    } else if (type === 'hit') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(150, now);
+        osc.frequency.exponentialRampToValueAtTime(50, now + 0.2);
+        gainNode.gain.setValueAtTime(0.5, now);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.2);
+        osc.start(now);
+        osc.stop(now + 0.2);
+    } else if (type === 'coin') {
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(800, now);
+        osc.frequency.setValueAtTime(1200, now + 0.1);
+        gainNode.gain.setValueAtTime(0.1, now);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.2);
+        osc.start(now);
+        osc.stop(now + 0.2);
+    }
+}
+
+/**
+ * 數學題目生成邏輯
+ */
+function generateProblem() {
+    const types = ['add', 'sub', 'mul', 'max', 'min', 'even'];
+    // 根據分數決定難度
+    let type;
+    if (score < 50) type = ['add', 'sub'][Math.floor(Math.random() * 2)];
+    else if (score < 150) type = types[Math.floor(Math.random() * 4)]; // add, sub, mul, max
+    else type = types[Math.floor(Math.random() * types.length)];
+
+    let qText = "";
+    let correctAns = 0;
+    let answers = [];
+
+    const r = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
+
+    switch(type) {
+        case 'add':
+            let a1 = r(1, 20), b1 = r(1, 20);
+            correctAns = a1 + b1;
+            qText = `${a1} + ${b1} = ?`;
+            answers = [correctAns, correctAns + r(1,3), correctAns - r(1,3)];
+            break;
+        case 'sub':
+            let a2 = r(10, 40), b2 = r(1, 10);
+            correctAns = a2 - b2;
+            qText = `${a2} - ${b2} = ?`;
+            answers = [correctAns, correctAns + r(1,2), correctAns - r(1,2)];
+            break;
+        case 'mul':
+            let a3 = r(2, 9), b3 = r(2, 9);
+            correctAns = a3 * b3;
+            qText = `${a3} × ${b3} = ?`;
+            answers = [correctAns, correctAns + a3, correctAns - 1];
+            break;
+        case 'max':
+            qText = "最大的是?";
+            let v1 = r(10, 50), v2 = r(10, 50), v3 = r(10, 50);
+            // 確保數字不同
+            while(v2 === v1) v2 = r(10, 50);
+            while(v3 === v1 || v3 === v2) v3 = r(10, 50);
+            correctAns = Math.max(v1, v2, v3);
+            answers = [v1, v2, v3]; // 這裡 answers 直接存顯示的數字
+            // 特殊處理：我們需要標記哪個是正確的，這裡 answers 陣列已經包含了選項
+            // 在生成障礙物時會重新打亂，這裡只需要回傳選項
+            break;
+        case 'min':
+            qText = "最小的是?";
+            let m1 = r(10, 50), m2 = r(10, 50), m3 = r(10, 50);
+            while(m2 === m1) m2 = r(10, 50);
+            while(m3 === m1 || m3 === m2) m3 = r(10, 50);
+            correctAns = Math.min(m1, m2, m3);
+            answers = [m1, m2, m3];
+            break;
+        case 'even':
+            qText = "哪個是偶數?";
+            let even = r(2, 20) * 2;
+            let odd1 = r(2, 20) * 2 + 1;
+            let odd2 = r(2, 20) * 2 + 1;
+            correctAns = even;
+            answers = [even, odd1, odd2];
+            break;
+    }
+
+    // 針對非比較題型，確保錯誤答案不重複且不等於正確答案
+    if (type !== 'max' && type !== 'min' && type !== 'even') {
+        let attempts = 0;
+        while ((answers[1] === answers[0] || answers[2] === answers[0] || answers[1] === answers[2]) && attempts < 100) {
+            answers[1] = Math.abs(correctAns + (Math.random() > 0.5 ? 1 : -1) * r(1, 5));
+            answers[2] = Math.abs(correctAns + (Math.random() > 0.5 ? 1 : -1) * r(1, 5));
+            attempts++;
+        }
+    }
+
+    return { question: qText, correct: correctAns, options: answers };
+}
+
+/**
+ * 障礙物類別
+ */
+class ObstacleRow {
+    constructor(z) {
+        this.z = z; // 深度 (0遠 -> 1近)
+        this.problem = generateProblem();
+        this.passed = false;
+        
+        // 打亂選項位置
+        this.lanes = [0, 1, 2];
+        for (let i = this.lanes.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [this.lanes[i], this.lanes[j]] = [this.lanes[j], this.lanes[i]];
+        }
+        
+        // 將選項分配給跑道
+        this.laneContents = [null, null, null];
+        this.laneContents[this.lanes[0]] = this.problem.options[0]; // 正確答案 (原始陣列第一個通常放正確的，或比較題中的一個)
+        
+        // 對於比較題，options 本身就是三個選項，對於計算題，options[0] 是正解
+        if (this.problem.question.includes('?')) {
+             // 計算題：options[0] 是正解，[1],[2]是錯的
+             // 隨機分配
+             let opts = [...this.problem.options];
+             // 洗牌 opts
+             for (let i = opts.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [opts[i], opts[j]] = [opts[j], opts[i]];
+             }
+             this.laneContents = opts;
+             // 重新標記哪個是正確的
+             this.correctVal = this.problem.correct;
+        } else {
+            // 比較題 Max/Min/Even
+            // options 已經是三個數字
+             let opts = [...this.problem.options];
+             // 洗牌
+             for (let i = opts.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [opts[i], opts[j]] = [opts[j], opts[i]];
+             }
+             this.laneContents = opts;
+             this.correctVal = this.problem.correct;
+        }
+        
+        // 更新 UI 顯示題目
+        document.getElementById('question-text').innerText = this.problem.question;
+    }
+}
+
+/**
+ * 核心遊戲邏輯
+ */
+function init() {
+    resize();
+    window.addEventListener('resize', resize);
+    
+    // 觸控監聽
+    canvas.addEventListener('touchstart', handleTouchStart, {passive: false});
+    canvas.addEventListener('touchmove', (e) => e.preventDefault(), {passive: false}); // 防止滾動
+    canvas.addEventListener('touchend', handleTouchEnd, {passive: false});
+    
+    // 鍵盤監聽 (測試用)
+    window.addEventListener('keydown', (e) => {
+        if (gameState !== 'PLAYING') return;
+        if (e.key === 'ArrowLeft') changeLane(-1);
+        if (e.key === 'ArrowRight') changeLane(1);
+    });
+
+    requestAnimationFrame(loop);
+}
+
+function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+}
+
+function startGame() {
+    score = 0;
+    hp = 3;
+    speed = 0.005; // 初始Z軸移動速度
+    obstacles = [];
+    currentLane = 1;
+    playerX = 1;
+    nextSpawnTime = 0;
+    
+    document.getElementById('score-val').innerText = score;
+    updateHearts();
+    document.getElementById('menu-overlay').classList.add('hidden');
+    document.getElementById('hud').classList.remove('hidden');
+    
+    gameState = 'PLAYING';
+    
+    // 初始化產生第一個問題
+    obstacles.push(new ObstacleRow(0));
+}
+
+function gameOver() {
+    gameState = 'GAMEOVER';
+    document.getElementById('menu-title').innerText = "GAME OVER";
+    document.getElementById('menu-subtitle').innerText = "再接再厲！";
+    document.getElementById('final-score').innerText = "最終分數: " + score;
+    document.getElementById('final-score').classList.remove('hidden');
+    document.getElementById('start-btn').innerText = "再玩一次";
+    document.getElementById('menu-overlay').classList.remove('hidden');
+    document.getElementById('question-text').innerText = "";
+}
+
+function updateHearts() {
+    let h = "";
+    for(let i=0; i<hp; i++) h += "❤";
+    document.getElementById('hp-val').innerText = h;
+}
+
+function changeLane(dir) {
+    playSound('jump');
+    currentLane += dir;
+    if (currentLane < 0) currentLane = 0;
+    if (currentLane > 2) currentLane = 2;
+}
+
+// 觸控處理邏輯
+function handleTouchStart(e) {
+    touchStartX = e.touches[0].clientX;
+    touchStartY = e.touches[0].clientY;
+}
+
+function handleTouchEnd(e) {
+    if (gameState !== 'PLAYING') return;
+    
+    const touchEndX = e.changedTouches[0].clientX;
+    const touchEndY = e.changedTouches[0].clientY;
+    
+    const diffX = touchEndX - touchStartX;
+    const diffY = touchEndY - touchStartY;
+    
+    // 水平滑動判斷，設定閥值避免誤觸
+    if (Math.abs(diffX) > Math.abs(diffY) && Math.abs(diffX) > 30) {
+        if (diffX > 0) changeLane(1);
+        else changeLane(-1);
+    }
+}
+
+/**
+ * 繪圖與物理計算
+ */
+function loop() {
+    // 清除畫面
+    ctx.fillStyle = '#2c3e50'; // 天空/背景色
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (gameState === 'PLAYING') {
+        update();
+    }
+    
+    draw();
+    requestAnimationFrame(loop);
+}
+
+function update() {
+    // 速度隨時間微幅增加
+    speed += 0.000001; 
+    
+    // 平滑移動角色
+    playerX += (currentLane - playerX) * 0.2;
+
+    // 障礙物移動與生成
+    // 確保場上至少有一個問題，且距離拉開
+    if (obstacles.length === 0 || obstacles[obstacles.length-1].z > 0.6) { // 當前一個跑過 60% 畫面
+        obstacles.push(new ObstacleRow(-0.5)); // 從遠處生成
+    }
+
+    for (let i = obstacles.length - 1; i >= 0; i--) {
+        let obs = obstacles[i];
+        obs.z += speed;
+
+        // 碰撞檢測
+        // Z軸接近玩家 (玩家設在 z=0.9 左右位置)
+        if (!obs.passed && obs.z > 0.85 && obs.z < 0.95) {
+            // 判斷當前跑道的答案是否正確
+            let selectedValue = obs.laneContents[currentLane];
+            
+            if (selectedValue === obs.correctVal) {
+                // 正確
+                score += 10;
+                playSound('coin');
+                document.getElementById('score-val').innerText = score;
+                obs.passed = true;
+                // 視覺提示: 增加一點速度感
+                speed += 0.0002;
+            } else {
+                // 錯誤
+                handleDamage();
+                obs.passed = true;
+            }
+        }
+
+        // 移除超出畫面的
+        if (obs.z > 1.2) {
+            obstacles.splice(i, 1);
+        }
+    }
+}
+
+function handleDamage() {
+    hp--;
+    updateHearts();
+    playSound('hit');
+    
+    // 紅色閃爍特效
+    const flash = document.getElementById('damage-flash');
+    flash.style.opacity = 0.5;
+    setTimeout(() => { flash.style.opacity = 0; }, 100);
+
+    if (hp <= 0) {
+        gameOver();
+    }
+}
+
+/**
+ * 透視投影繪圖輔助
+ * 將 3D (Lane, Z) 轉換為 2D (x, y, scale)
+ */
+function project(lane, z) {
+    // 透視參數
+    const fov = 1.2;
+    const cameraHeight = 1.0;
+    
+    // Z轉換：越遠越小，z=0是遠方消逝點，z=1是眼前
+    // 我們遊戲邏輯 z 從 -0.5 到 1.2
+    // 為了繪圖方便，我們將遊戲邏輯 z 映射到視覺深度
+    // 視覺上：0 (地平線) -> 1 (螢幕底端)
+    
+    // 簡單梯形投影公式
+    // 畫布高度 y = z * height
+    // 寬度 scale = z
+    
+    // 修正 Z 以避免負數除法 (確保在鏡頭前)
+    let visualZ = z; 
+    if (visualZ < 0.01) visualZ = 0.01;
+    
+    // 偽 3D X 座標計算
+    // 畫面中心
+    const cx = canvas.width / 2;
+    const cy = canvas.height * 0.3; // 地平線高度
+    
+    // 跑道寬度隨 Z 變化
+    const bottomWidth = canvas.width * 0.8;
+    const topWidth = canvas.width * 0.05;
+    
+    // 內插計算當前 Z 的跑道總寬
+    const currentRoadWidth = topWidth + (bottomWidth - topWidth) * visualZ;
+    
+    // 計算該 Lane 的中心點 X
+    // Lane 0: -1, Lane 1: 0, Lane 2: 1
+    const laneOffset = lane - 1; 
+    const x = cx + laneOffset * (currentRoadWidth / 3);
+    
+    // Y 座標：地平線到最底
+    const y = cy + visualZ * (canvas.height - cy);
+    
+    return { x, y, scale: visualZ * 1.5 }; // scale 用於物體大小
+}
+
+function draw() {
+    // 1. 繪製地板/跑道
+    const horizonY = canvas.height * 0.3;
+    
+    // 地面
+    const grad = ctx.createLinearGradient(0, horizonY, 0, canvas.height);
+    grad.addColorStop(0, '#34495e');
+    grad.addColorStop(1, '#2c3e50');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, horizonY, canvas.width, canvas.height - horizonY);
+
+    // 繪製跑道線 (利用投影)
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+    ctx.lineWidth = 2;
+    
+    // 畫 4 條線定義 3 條跑道
+    for (let l = 0; l <= 3; l++) {
+        // 模擬兩點連線：遠處(z=0) 到 近處(z=1)
+        const p1 = project(l * 0.66 + 0.5, 0); // Hacky mapping to align lines
+        const p2 = project(l * 0.66 + 0.5, 1);
+        
+        ctx.beginPath();
+        // 修正跑道線邏輯
+        // 左邊界: lane 0 的左側 -> lane = 0.5 (虛擬)
+        // 實際上我們用簡單幾何畫梯形比較快
+        let laneX_top = canvas.width/2 + (l-1.5) * (canvas.width * 0.05 / 3);
+        let laneX_bot = canvas.width/2 + (l-1.5) * (canvas.width * 0.8 / 3);
+        
+        ctx.moveTo(laneX_top, horizonY);
+        ctx.lineTo(laneX_bot, canvas.height);
+        ctx.stroke();
+    }
+
+    // 2. 繪製障礙物 / 答案門
+    // 從遠到近畫，確保覆蓋順序
+    // sort obstacles by z (雖然邏輯上已經是排好的)
+    
+    obstacles.forEach(obs => {
+        if (obs.z < 0) return; // 太遠不畫
+
+        // 對每個選項畫一個方塊
+        for (let l = 0; l < 3; l++) {
+            const p = project(l, obs.z);
+            const size = 60 * p.scale;
+            
+            // 門的顏色
+            if (obs.passed) {
+                ctx.fillStyle = 'rgba(100, 100, 100, 0.5)'; // 已通過變暗
+            } else {
+                // 為了不讓玩家直接用顏色判斷，統一顏色，或者用些微差異裝飾
+                // 這裡使用隨機顏色概念裝飾，但統一色調
+                 ctx.fillStyle = `hsl(${200 + l * 20}, 70%, 50%)`;
+            }
+
+            // 繪製門板 (長方形)
+            ctx.shadowBlur = 10;
+            ctx.shadowColor = 'black';
+            ctx.fillRect(p.x - size/2, p.y - size, size, size);
+            ctx.shadowBlur = 0;
+
+            // 繪製文字 (答案)
+            ctx.fillStyle = 'white';
+            ctx.font = `bold ${Math.max(10, 30 * p.scale)}px Arial`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(obs.laneContents[l], p.x, p.y - size/2);
+        }
+    });
+
+    // 3. 繪製玩家
+    // 玩家位置固定在 Z = 0.9，但 X 根據 playerX 變換
+    if (gameState !== 'GAMEOVER') {
+        const pPlayer = project(playerX, 0.9);
+        const pSize = 50; 
+        
+        // 簡單的小人圖形
+        ctx.save();
+        ctx.translate(pPlayer.x, pPlayer.y);
+        
+        // 跑步震動效果
+        const bounce = Math.sin(Date.now() / 100) * 10;
+        ctx.translate(0, -pSize + bounce);
+
+        // 身體
+        ctx.fillStyle = '#e67e22';
+        ctx.beginPath();
+        ctx.arc(0, 0, pSize/2, 0, Math.PI * 2);
+        ctx.fill();
+        
+        // 頭帶/裝飾
+        ctx.fillStyle = '#f1c40f';
+        ctx.fillRect(-pSize/2, -pSize/2, pSize, 10);
+
+        // 眼睛
+        ctx.fillStyle = 'white';
+        ctx.beginPath();
+        ctx.arc(-10, -5, 8, 0, Math.PI * 2);
+        ctx.arc(10, -5, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'black';
+        ctx.beginPath();
+        ctx.arc(-10 + (currentLane-1)*2, -5, 3, 0, Math.PI * 2); // 眼睛看方向
+        ctx.arc(10 + (currentLane-1)*2, -5, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+    }
+}
+
+// 啟動
+init();
+
+</script>
+</body>
+</html>
